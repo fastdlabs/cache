@@ -62,14 +62,9 @@ class CachePool
         if (isset($this->connections[$key])) {
             $connection = $this->connections[$key];
 
-            $needsReconnect = match (true) {
-                $connection instanceof RedisAdapter => !$connection->ping(),
-                $connection instanceof MemcachedAdapter => !$connection->getStats(),
-                default => false
-            };
-
-            if ($needsReconnect) {
-                $this->connections[$key] = null;
+            if (!$this->isConnectionHealthy($connection)) {
+                $this->closeConnection($connection);
+                unset($this->connections[$key]);
             }
         }
 
@@ -106,8 +101,15 @@ class CachePool
 
     private function acquire(string $key): mixed
     {
-        if (!empty($this->idleConnections[$key])) {
-            return array_pop($this->idleConnections[$key]);
+        while (!empty($this->idleConnections[$key])) {
+            $connection = array_pop($this->idleConnections[$key]);
+
+            if ($this->isConnectionHealthy($connection)) {
+                return $connection;
+            }
+
+            $this->closeConnection($connection);
+            $this->connectionCount[$key]--;
         }
 
         $count = $this->connectionCount[$key] ?? 0;
@@ -185,6 +187,38 @@ class CachePool
         });
 
         return $adapter;
+    }
+
+    private function isConnectionHealthy(mixed $connection): bool
+    {
+        try {
+            if ($connection instanceof \Redis || $connection instanceof \RedisCluster) {
+                return (bool) $connection->ping();
+            }
+
+            if ($connection instanceof \Memcached) {
+                $stats = $connection->getStats();
+
+                return $stats !== [];
+            }
+
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    private function closeConnection(mixed $connection): void
+    {
+        try {
+            if ($connection instanceof \Redis || $connection instanceof \RedisCluster) {
+                $connection->close();
+            } elseif ($connection instanceof \Memcached) {
+                $connection->quit();
+            }
+        } catch (Throwable) {
+            // A dead connection is already unusable; dropping it is enough.
+        }
     }
 
     protected function createConnection(string $key): mixed
